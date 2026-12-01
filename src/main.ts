@@ -1,4 +1,5 @@
 import { BreakoutGame } from './game';
+import { initPlatform, sendPlatformMessage } from './platform';
 
 const game = new BreakoutGame();
 
@@ -110,4 +111,13 @@ setupLevelSelect();
 setupShortcuts();
 setupUiSounds();
 
-game.start().catch(err => console.error('Failed to start game:', err));
+async function boot(): Promise<void> {
+    const platformReady = await initPlatform({
+        onSuspend: () => game.suspendForPlatform(),
+        onRestore: () => game.restoreFromPlatform(),
+    });
+    await game.start();
+    if (platformReady) sendPlatformMessage('game_ready');
+}
+
+boot().catch(err => console.error('Failed to start game:', err));

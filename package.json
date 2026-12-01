@@ -6,6 +6,8 @@
     "dev": "vite",
     "start": "vite",
     "build": "vite build",
+    "build:zip": "vite build && rm -f neon-breakout.zip && cd dist && zip -r ../neon-breakout.zip . -x '*.DS_Store' '*graft*'",
+    "build zip": "vite build:zip",
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "test": "echo \"Error: no test specified\" && exit 1"

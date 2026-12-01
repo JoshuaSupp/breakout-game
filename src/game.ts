@@ -4,6 +4,7 @@ import { Backdrop } from './backdrop';
 import { BOSS_LEVELS, Boss, Rect } from './boss';
 import { Effects, createGlowTexture, pixelText } from './effects';
 import { buildLevel, LevelLayout } from './levels';
+import { isRewardedAvailable, sendPlatformMessage, showInterstitial, showRewarded } from './platform';
 import {
     BRICK_COLORS,
     PALETTES,
@@ -240,6 +241,12 @@ export class BreakoutGame {
     private readonly MAX_LEVELS = 30;
     private resumeAfterLevelSelect = false;
     private levelClearTimer: number | null = null;
+    private continueUsed = false;
+    private gameplayActive = false;
+    private pausedByPlatform = false;
+    private resultPopupBusy = false;
+
+    private static readonly CONTINUE_TIME_BONUS = 30;
 
     private soundManager: SoundManager;
     private resizeHandler: () => void;
@@ -542,6 +549,7 @@ export class BreakoutGame {
             playBtn.blur();
             this.shownReward = null;
             this.gameState = 'playing';
+            if (!this.introIsResume) sendPlatformMessage('level_started');
             if (!this.introIsResume && this.useBonusPreferred()) {
                 this.spendBank();
             }
@@ -630,6 +638,7 @@ export class BreakoutGame {
 
         this.initializeGame();
         this.gameState = 'playing';
+        sendPlatformMessage('level_started');
     }
 
     public pause(): void {
@@ -641,6 +650,24 @@ export class BreakoutGame {
     public resume(): void {
         if (this.gameState === 'paused') {
             this.gameState = 'playing';
+        }
+    }
+
+    /** An ad or the platform took over: freeze gameplay and silence audio. */
+    public suspendForPlatform(): void {
+        this.soundManager.setAdMuted(true);
+        if (this.gameState === 'playing') {
+            this.gameState = 'paused';
+            this.pausedByPlatform = true;
+        }
+    }
+
+    public restoreFromPlatform(): void {
+        this.soundManager.setAdMuted(false);
+        if (this.pausedByPlatform) {
+            this.pausedByPlatform = false;
+            const menuOpen = document.getElementById('sideMenu')?.classList.contains('show');
+            if (!menuOpen) this.resume();
         }
     }
 
@@ -728,6 +755,7 @@ export class BreakoutGame {
     }
 
     private resetArena(): void {
+        this.continueUsed = false;
         this.clearPowerUpDrops();
         this.activePowerUpEffects.clear();
         this.effects.clear();
@@ -906,9 +934,12 @@ export class BreakoutGame {
         this.soundManager.playLevelClear();
         this.effects.showBanner('BOSS DEFEATED', this.describeReward(reward), 0xffd319);
         this.soundManager.stopBossMusic();
+        sendPlatformMessage('level_completed');
 
-        this.levelClearTimer = window.setTimeout(() => {
+        this.levelClearTimer = window.setTimeout(async () => {
             this.levelClearTimer = null;
+            if (this.gameState !== 'levelClear') return;
+            await showInterstitial('boss_defeated');
             if (this.gameState === 'levelClear') {
                 this.levelComplete();
             }
@@ -956,9 +987,12 @@ export class BreakoutGame {
         this.soundManager.playLevelClear();
         this.effects.flash(0xffffff, 0.25);
         this.effects.showBanner('STAGE CLEAR', this.describeReward(reward), 0x3df5a7);
+        sendPlatformMessage('level_completed');
 
-        this.levelClearTimer = window.setTimeout(() => {
+        this.levelClearTimer = window.setTimeout(async () => {
             this.levelClearTimer = null;
+            if (this.gameState !== 'levelClear') return;
+            await showInterstitial('stage_clear');
             if (this.gameState !== 'levelClear') return;
             if (BOSS_LEVELS[this.currentLevel]) {
                 this.beginBossFight();
@@ -1075,12 +1109,57 @@ export class BreakoutGame {
         this.soundManager.stopBossMusic();
         this.addToHistory('Loss');
         this.soundManager.playGameOver();
+        sendPlatformMessage('level_failed');
+        this.showFailurePopup('lives');
+    }
+
+    private showFailurePopup(reason: 'lives' | 'time', allowContinue: boolean = true): void {
+        const message =
+            reason === 'time'
+                ? `The clock beat you on stage ${pad(this.currentLevel, 2)}.`
+                : this.boss
+                  ? `The ${this.boss.config.name} shot you down.`
+                  : `Stage ${pad(this.currentLevel, 2)} got the better of you.`;
+        const actions = this.retryActions();
+        if (allowContinue && !this.continueUsed && isRewardedAvailable()) {
+            actions.unshift({
+                label: reason === 'time' ? `Watch Ad: +${this.formatTime(BreakoutGame.CONTINUE_TIME_BONUS)} Time` : 'Watch Ad: +1 Life',
+                variant: 'primary',
+                onClick: () => void this.continueWithAd(reason),
+            });
+            actions[1].variant = 'secondary';
+        }
         this.showResultPopup({
-            title: 'Game Over',
-            message: this.boss ? `The ${this.boss.config.name} shot you down.` : `Stage ${pad(this.currentLevel, 2)} got the better of you.`,
+            title: reason === 'time' ? "Time's Up" : 'Game Over',
+            message,
             tone: 'danger',
-            actions: this.retryActions(),
+            actions,
         });
+    }
+
+    private async continueWithAd(reason: 'lives' | 'time'): Promise<void> {
+        const rewarded = await showRewarded(reason === 'time' ? 'continue_time' : 'continue_life');
+        if (this.gameState !== 'gameOver') return;
+        if (!rewarded) {
+            this.showFailurePopup(reason, false);
+            return;
+        }
+
+        this.continueUsed = true;
+        if (reason === 'time') {
+            this.timeLeft += BreakoutGame.CONTINUE_TIME_BONUS;
+            this.timeLimit += BreakoutGame.CONTINUE_TIME_BONUS;
+            this.timeBarMax = Math.max(this.timeBarMax, this.timeLeft);
+        } else {
+            this.lives = 1;
+            this.invulnerable = INVULNERABLE_FRAMES;
+            if (this.balls.length === 0) this.spawnBall(true);
+        }
+        if (this.boss) this.soundManager.startBossMusic(this.boss.config.style);
+        this.soundManager.playPowerUp();
+        this.effects.showBanner('SECOND CHANCE', reason === 'time' ? `+${this.formatTime(BreakoutGame.CONTINUE_TIME_BONUS)} TIME` : '+1 LIFE', 0x3df5a7);
+        this.updateUI(true);
+        this.gameState = 'playing';
     }
 
     private handleTimeUp(): void {
@@ -1089,12 +1168,8 @@ export class BreakoutGame {
         this.soundManager.stopBossMusic();
         this.addToHistory('Loss');
         this.soundManager.playGameOver();
-        this.showResultPopup({
-            title: "Time's Up",
-            message: `The clock beat you on stage ${pad(this.currentLevel, 2)}.`,
-            tone: 'danger',
-            actions: this.retryActions(),
-        });
+        sendPlatformMessage('level_failed');
+        this.showFailurePopup('time');
     }
 
     private showWin(): void {
@@ -1106,8 +1181,8 @@ export class BreakoutGame {
             message: `All ${this.MAX_LEVELS} stages cleared. Absolute legend.`,
             tone: 'success',
             actions: [
-                { label: 'Play Again', variant: 'primary', onClick: () => this.startLevel(1) },
-                { label: 'Select Stage', variant: 'secondary', onClick: () => this.openLevelSelect() },
+                { label: 'Play Again', variant: 'primary', onClick: () => this.afterAdBreak(() => this.startLevel(1)) },
+                { label: 'Select Stage', variant: 'secondary', onClick: () => this.afterAdBreak(() => this.openLevelSelect()) },
             ],
         });
     }
@@ -1115,10 +1190,20 @@ export class BreakoutGame {
     private retryActions(): PopupAction[] {
         return [
             this.boss
-                ? { label: 'Retry Boss', variant: 'primary', onClick: () => this.retryBoss() }
-                : { label: 'Retry Stage', variant: 'primary', onClick: () => this.startLevel(this.currentLevel) },
-            { label: 'Select Stage', variant: 'secondary', onClick: () => this.openLevelSelect() },
+                ? { label: 'Retry Boss', variant: 'primary', onClick: () => this.afterAdBreak(() => this.retryBoss()) }
+                : { label: 'Retry Stage', variant: 'primary', onClick: () => this.afterAdBreak(() => this.startLevel(this.currentLevel)) },
+            { label: 'Select Stage', variant: 'secondary', onClick: () => this.afterAdBreak(() => this.openLevelSelect()) },
         ];
+    }
+
+    /** Shows an interstitial at a natural break, then carries on. */
+    private afterAdBreak(next: () => void): void {
+        if (this.resultPopupBusy) return;
+        this.resultPopupBusy = true;
+        void showInterstitial('game_over').finally(() => {
+            this.resultPopupBusy = false;
+            next();
+        });
     }
 
     private showResultPopup({ title, message, tone, actions }: ResultPopup): void {
@@ -1171,6 +1256,12 @@ export class BreakoutGame {
     }
 
     private gameLoop(ticker: PIXI.Ticker): void {
+        const active = this.gameState === 'playing';
+        if (active !== this.gameplayActive) {
+            this.gameplayActive = active;
+            sendPlatformMessage(active ? 'gameplay_started' : 'gameplay_stopped');
+        }
+
         const dt = Math.min(ticker.deltaTime, 2);
         this.elapsed += dt;
 

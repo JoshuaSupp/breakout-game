@@ -20,6 +20,7 @@ export class SoundManager {
     private paddleHitSound: Howl;
     private musicEnabled: boolean = true;
     private soundEnabled: boolean = true;
+    private adMuted = false;
     private readonly bossMusic = new BossMusic(() => Howler.ctx);
 
     constructor() {
@@ -48,13 +49,20 @@ export class SoundManager {
         });
     }
 
+    private musicAudible(): boolean {
+        return this.musicEnabled && !document.hidden && !this.adMuted;
+    }
+
     private handleVisibilityChange(): void {
-        if (document.hidden) {
-            this.bgMusic.mute(true);
-        } else if (this.musicEnabled) {
-            this.bgMusic.mute(false);
-        }
-        this.bossMusic.setAudible(this.musicEnabled && !document.hidden);
+        this.bgMusic.mute(!this.musicAudible());
+        this.bossMusic.setAudible(this.musicAudible());
+    }
+
+    public setAdMuted(muted: boolean): void {
+        this.adMuted = muted;
+        Howler.mute(muted);
+        this.bgMusic.mute(!this.musicAudible());
+        this.bossMusic.setAudible(this.musicAudible());
     }
 
     public playMusic(): void {
@@ -69,20 +77,16 @@ export class SoundManager {
 
     public setMusicEnabled(enabled: boolean): void {
         this.musicEnabled = enabled;
-        if (enabled) {
-            this.bgMusic.mute(false);
-            if (!this.bgMusic.playing() && !this.bossMusic.playing) {
-                this.bgMusic.play();
-            }
-        } else {
-            this.bgMusic.mute(true);
+        this.bgMusic.mute(!this.musicAudible());
+        if (enabled && !this.bgMusic.playing() && !this.bossMusic.playing) {
+            this.bgMusic.play();
         }
-        this.bossMusic.setAudible(enabled && !document.hidden);
+        this.bossMusic.setAudible(this.musicAudible());
     }
 
     public startBossMusic(style: BossStyle): void {
         this.bgMusic.pause();
-        this.bossMusic.start(style, this.musicEnabled && !document.hidden);
+        this.bossMusic.start(style, this.musicAudible());
     }
 
     public setBossEnraged(enraged: boolean): void {
@@ -193,7 +197,7 @@ export class SoundManager {
     }
 
     private tone(notes: number[], options: ToneOptions = {}): void {
-        if (!this.soundEnabled) return;
+        if (!this.soundEnabled || this.adMuted) return;
         const ctx = Howler.ctx;
         if (!ctx) return;
         if (ctx.state === 'suspended') {
